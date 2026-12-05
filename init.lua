@@ -3,7 +3,19 @@
 -- My Neovim colors in rift. By default it just recolors rift's own
 -- highlighting. Turn on `exact` and it has a headless Neovim do the
 -- highlighting instead, so it matches Neovim exactly. See the README.
-local M = {}
+local M = {
+  name = "rift-drewgo-theme",
+  version = "0.2.0",
+  api_level = 1,
+  options = {
+    styles = { type = "table", default = {}, desc = "Overrides for single groups, e.g. { comment = { italic = true } }" },
+    exact = { type = "boolean", default = false, desc = "Have a headless Neovim do the highlighting" },
+    nvim = { type = "string", default = "nvim", desc = "Neovim executable (exact mode)" },
+    max_bytes = { type = "integer", default = 300000, desc = "Bigger files just get the plain colors (exact mode)" },
+    nvim_init = { type = "string", default = "", desc = "Extra Lua for the headless Neovim (exact mode)" },
+    cache_dir = { type = "string", default = "", desc = "Scratch files for exact mode; \"\" means %TEMP%/rift-drewgo-theme" },
+  },
+}
 
 local NORMAL = "#EBDBB2"
 
@@ -65,57 +77,37 @@ local is_windows = package.config:sub(1, 1) == "\\"
 local sep = is_windows and "\\" or "/"
 
 local function file_exists(path)
-  local f = io.open(path, "rb")
-  if f then f:close() end
-  return f ~= nil
+  return rift.fs.exists(path)
 end
 
 local function read_file(path)
-  local f = io.open(path, "rb")
-  if not f then return nil end
-  local s = f:read("a")
-  f:close()
-  return s
+  return (rift.fs.read(path))
 end
 
 local function write_file(path, text)
-  local f, err = io.open(path, "wb")
-  if not f then return nil, err end
-  f:write(text)
-  f:close()
-  return true
+  return rift.fs.write(path, text)
 end
 
 -- Find an executable on PATH (on Windows it could be .exe, .cmd or .bat).
 local function which(name)
-  for dir in (os.getenv("PATH") or ""):gmatch(is_windows and "[^;]+" or "[^:]+") do
+  for dir in (rift.env.get("PATH") or ""):gmatch(is_windows and "[^;]+" or "[^:]+") do
     for _, ext in ipairs(is_windows and { ".exe", ".cmd", ".bat", "" } or { "" }) do
       if file_exists(dir .. sep .. name .. ext) then return dir .. sep .. name .. ext end
     end
   end
 end
 
--- Run a program in the background and call cb(ok) when it exits. rift has
--- no os.execute or io.popen, so nothing here can wait for a process.
+-- Run a program in the background and call cb(ok) when it exits.
 local function run(cmd, args, cb)
-  local id = rift.job.start({
+  local job = rift.job.start({
     cmd = cmd,
     args = args,
     on_exit = function(code) if cb then cb(code == 0) end end,
   })
-  rift.job.close_stdin(id)
+  job:close_stdin()
 end
 
-local opts = {
-  exact = false, -- have Neovim do the highlighting
-  nvim = "nvim",
-  max_bytes = 300000, -- bigger files just get the plain colors
-  -- Extra Lua for the headless Neovim, for tree-sitter things my config does
-  -- outside of queries (custom predicates, language.register, ...).
-  nvim_init = "",
-  -- Scratch files: the scripts below, the color dump, a copy of the buffer.
-  cache_dir = (os.getenv("TEMP") or os.getenv("TMPDIR") or "/tmp") .. sep .. "rift-drewgo-theme",
-}
+local opts -- set in setup
 
 local KIND = "drewgo."
 -- Change the name if the dump format changes, so old dumps get ignored.
@@ -328,12 +320,8 @@ finish()
 local function path(name) return opts.cache_dir .. sep .. name end
 
 local function ensure_cache_dir(cb)
-  if file_exists(path("highlight.lua")) then return cb() end
-  if is_windows then
-    run("cmd", { "/C", "mkdir", opts.cache_dir }, cb)
-  else
-    run("mkdir", { "-p", opts.cache_dir }, cb)
-  end
+  pcall(rift.fs.mkdir, opts.cache_dir, { parents = true })
+  cb()
 end
 
 local function lua_str(p) return "'" .. p:gsub("\\", "/"):gsub("'", "\\'") .. "'" end
@@ -363,8 +351,8 @@ end
 
 local applied = {} -- buffer id -> the text its highlights were made for
 
-local function clear()
-  rift.annotations.clear(KIND)
+local function clear(buf)
+  (buf or rift.buf()):unannotate({ ns = KIND })
 end
 
 -- One annotation kind per look ("drewgo.ff922f-b"), registered the first
@@ -380,7 +368,7 @@ local function kind_for(key)
     for l in (rest:match("^%-(%a+)") or ""):gmatch(".") do style[ATTRS[l]] = true end
     local bg = rest:match("_(%x%x%x%x%x%x)$")
     if bg then style.bg = "#" .. bg end
-    rift.annotations.register_kind(kind, { style = style })
+    rift.annotation.register_kind(kind, { style = style })
   end
   return kind
 end
@@ -388,30 +376,31 @@ end
 -- The current buffer's name and text, or nothing if it isn't a real file.
 local function current()
   if not M.nvim_path then return end
-  local kind = rift.buf_kind()
-  if kind ~= "file" and kind ~= "scratch" then return end
-  local name = rift.get_filepath()
+  local buf = rift.buf()
+  local info = buf:info()
+  if info.kind ~= "file" and info.kind ~= "scratch" then return end
+  local name = info.path or info.name
   if not name or name == "" then return end
-  return name, table.concat(rift.get_lines(1, -1), "\n")
+  return name, table.concat(buf:lines(), "\n"), buf
 end
 
 local generation = 0 -- bumped per run, so only the newest result is used
 local finished       -- { buf, text } of a run whose out.txt is ready
 
 -- Highlight the current buffer. Skips it if the text hasn't changed, unless
--- `force` is set. Neovim runs in the background; when it's done, a :lua
--- command applies the result (job callbacks only get 150 ms, and adding
--- every highlight to a big file can take longer).
+-- `force` is set. Neovim runs in the background; when it's done, the result
+-- is applied from rift.schedule.
+local apply
 function M.highlight(force)
-  local name, text = current()
+  local name, text, handle = current()
   if not name then return end
-  local buf = rift.current_buf()
+  local buf = handle.id
   if not force and applied[buf] == text then return end
   applied[buf] = text
   generation = generation + 1
   local gen = generation
   if #text > opts.max_bytes then
-    clear()
+    clear(handle)
     return
   end
 
@@ -427,7 +416,7 @@ function M.highlight(force)
       name, path("out.txt"), path(COLORS), path("init.lua") }, function()
       if gen ~= generation then return end
       finished = { buf = buf, text = text }
-      rift.exec_action('editor:run:lua _rift_commands["NvimSyntax"].fn({"apply"})')
+      rift.schedule(apply)
     end)
   end
   if file_exists(path(COLORS)) then highlight() else dump_colors(highlight) end
@@ -435,17 +424,34 @@ end
 
 -- Add the highlights from the last finished run, if that buffer is still
 -- showing the same text.
-local function apply()
+function apply()
   local done = finished
   finished = nil
-  if not done or rift.current_buf() ~= done.buf or select(2, current()) ~= done.text then return end
+  local _, text, buf = current()
+  if not done or not buf or buf.id ~= done.buf or text ~= done.text then return end
   local out = read_file(path("out.txt"))
   if not out or out == "" then return end
 
-  clear()
+  -- 0-based byte offsets in the text -> positions.
+  local starts, off = {}, 0
+  for i, l in ipairs(buf:lines()) do
+    starts[i] = off
+    off = off + #l + 1
+  end
+  local function pos(o)
+    local lo, hi = 1, #starts
+    while lo < hi do
+      local mid = (lo + hi + 1) // 2
+      if starts[mid] <= o then lo = mid else hi = mid - 1 end
+    end
+    return { row = lo, col = o - starts[lo] }
+  end
+
+  clear(buf)
   local n = 0
   for s, e, k in out:gmatch("(%d+) (%d+) ([%w_%-]+)\n") do
-    rift.annotations.add { kind = kind_for(k), range = { tonumber(s), tonumber(e) }, owner = "plugin" }
+    buf:annotate({ ns = KIND, kind = kind_for(k),
+      range = { start = pos(tonumber(s)), stop = pos(tonumber(e)) } })
     n = n + 1
   end
   M.last_count = n
@@ -455,77 +461,69 @@ end
 local function setup_exact()
   M.nvim_path = which(opts.nvim) or (file_exists(opts.nvim) and opts.nvim) or nil
   if not M.nvim_path then
-    rift.notify("warn", "rift-drewgo-theme: " .. opts.nvim .. " not found on PATH")
+    rift.notify("rift-drewgo-theme: " .. opts.nvim .. " not found on PATH", "warn")
     return
   end
 
-  -- `:NvimSyntax` always re-runs. The events below pass "changed" so they
-  -- skip buffers that haven't changed. "apply" is M.highlight's own.
-  rift.register_command("NvimSyntax", function(args)
-    local arg = args and args[1]
-    if arg == "apply" then return apply() end
-    M.highlight(arg ~= "changed")
-  end, "Re-highlight this buffer the way Neovim does")
-  rift.register_command("NvimSyntaxColors", function()
+  -- `:NvimSyntax` always re-runs. `:NvimSyntax changed` skips a buffer that
+  -- hasn't changed.
+  rift.cmd.register("NvimSyntax", function(ctx)
+    M.highlight(ctx.args[1] ~= "changed")
+  end, { desc = "Re-highlight this buffer the way Neovim does" })
+  rift.cmd.register("NvimSyntaxColors", function()
     dump_colors(function()
       applied = {}
       M.highlight(true)
     end)
-  end, "Reload colors from the Neovim config, then re-highlight")
+  end, { desc = "Reload colors from the Neovim config, then re-highlight" })
 
-  -- Only hook the events once, even if setup runs again.
-  if M._registered then
-    write_scripts()
-    return
-  end
-  M._registered = true
   -- Refresh the colors in the background; the next run picks them up.
   write_scripts(function()
     if file_exists(path(COLORS)) then dump_colors() end
     M.highlight(false) -- in case a buffer opened before the scripts were there
   end)
-  -- rift kills event handlers that take over 150 ms, but not commands, so
-  -- the handlers just queue a :lua that does the real work.
+  -- Event handlers just schedule the real work, so they return quickly.
   local function queue(force)
-    local name, text = current()
-    if not name or (not force and applied[rift.current_buf()] == text) then return end
-    rift.exec_action('editor:run:lua _rift_commands["NvimSyntax"].fn({'
-      .. (force and '"force"' or '"changed"') .. '})')
+    local name, text, buf = current()
+    if not name or (not force and applied[buf.id] == text) then return end
+    rift.schedule(function() M.highlight(force) end)
   end
-  rift.on("BufOpen", function() queue(true) end)
-  rift.on("BufEnter", function() queue(false) end)
-  rift.on("BufReload", function() queue(true) end)
+  rift.event.on("BufOpen", function() queue(true) end)
+  rift.event.on("BufEnter", function() queue(false) end)
+  rift.event.on("BufReload", function() queue(true) end)
   -- CursorHold only fires once per cursor spot, so an edit that doesn't move
-  -- the cursor (x, r) would never refresh. TextChangedCoarse catches that.
+  -- the cursor (x, r) would never refresh. TextChanged catches that.
   -- Normal typing moves the cursor, so this doesn't run on every key.
   local held -- where the last CursorHold happened
-  rift.on("CursorHold", function(ev)
-    held = { ev.buf, ev.row, ev.col }
+  local function here()
+    local c = rift.win():cursor()
+    return { rift.buf().id, c.row, c.col }
+  end
+  rift.event.on("CursorHold", function()
+    held = here()
     queue(false)
   end)
-  rift.on("CursorMoved", function(ev)
-    if held and (ev.buf ~= held[1] or ev.row ~= held[2] or ev.col ~= held[3]) then held = nil end
+  rift.event.on("CursorMoved", function()
+    local h = here()
+    if held and (h[1] ~= held[1] or h[2] ~= held[2] or h[3] ~= held[3]) then held = nil end
   end)
-  local function edited_in_place()
-    if not held or rift.current_buf() ~= held[1] then return end
-    local row, col = rift.get_cursor()
-    if row == held[2] and col == held[3] then queue(false) end
-  end
-  rift.on("TextChangedCoarse", edited_in_place)
-  -- dd, d{motion} and c{motion} don't fire TextChangedCoarse, so those wait
-  -- until the cursor moves.
+  rift.event.on("TextChanged", function()
+    if not held then return end
+    local h = here()
+    if h[1] == held[1] and h[2] == held[2] and h[3] == held[3] then queue(false) end
+  end)
 end
 
 -- `styles` overrides single groups, e.g. { comment = { italic = true } }.
 -- `exact` turns on Neovim mode. The rest of `opts` above is for that.
-function M.setup(user_opts)
-  user_opts = user_opts or {}
-  for group, style in pairs(user_opts.styles or {}) do M.styles[group] = style end
-  for k, v in pairs(user_opts) do
-    if k ~= "styles" then opts[k] = v end
+function M.setup(o)
+  opts = o
+  if opts.cache_dir == "" then
+    opts.cache_dir = (rift.env.get("TEMP") or rift.env.get("TMPDIR") or "/tmp") .. sep .. "rift-drewgo-theme"
   end
+  for group, style in pairs(opts.styles) do M.styles[group] = style end
   M.apply()
-  rift.register_command("DrewgoColors", M.apply, "Set the syntax colors to my Neovim's again")
+  rift.cmd.register("DrewgoColors", M.apply, { desc = "Set the syntax colors to my Neovim's again" })
   if opts.exact then setup_exact() end
 end
 
