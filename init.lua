@@ -61,13 +61,19 @@ M.styles = {
 }
 
 function M.apply()
+  local table_fg = {}
   for color, groups in pairs(M.colors) do
     for _, group in ipairs(groups) do
+      table_fg[group] = color
       rift.highlight.set(group, { fg = color })
     end
   end
+  -- rift.highlight.set replaces a group's whole style, so a style without a
+  -- color (`{ italic = true }`) keeps the table's color.
   for group, style in pairs(M.styles) do
-    rift.highlight.set(group, style)
+    local merged = { fg = table_fg[group] }
+    for k, v in pairs(style) do merged[k] = v end
+    rift.highlight.set(group, merged)
   end
 end
 

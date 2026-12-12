@@ -58,8 +58,9 @@ end)
 describe("exact mode", function()
   t.config({ exact = true })
 
-  -- Annotations drawn by exact mode. (Filtered by kind: rift 0.8 returns
-  -- nothing for annotations({ ns = "drewgo." }), though that is their ns.)
+  -- Annotations drawn by exact mode. Filtered by kind because an `ns`
+  -- filter only matches annotations owned by the calling plugin, and this
+  -- test runs as the rift-test harness.
   local function drawn()
     local out = {}
     for _, a in ipairs(t.buf():annotations({})) do
@@ -83,14 +84,16 @@ describe("exact mode", function()
 
   it("colors a keyword the way Neovim does", function()
     t.buffer({ "local x = 1" }, { name = "a.lua" })
-    t.wait(8000)
+    t.wait_until(function() return #kinds_at(1, 0) > 0 end, 30000)
     local kinds = kinds_at(1, 0)
     t.eq(1, #kinds, "annotations on `local`")
     t.ok(tostring(kinds[1]):match("^drewgo%.ff922f"), "`local` drawn as " .. tostring(kinds[1]))
   end)
 
-  it("refreshes after an edit that leaves the cursor in place", function()
+  it("refreshes after typing on another line", function()
     t.buffer({ "local x = 1", "" }, { name = "a.lua" })
+    -- Fixed waits, not t.wait_until: its checks are keypresses, and they
+    -- upset the CursorHold this refresh relies on.
     t.wait(8000)
     t.feed("jilocal y = 2<Esc>")
     t.wait(3000)
